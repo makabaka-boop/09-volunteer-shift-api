@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -85,6 +86,44 @@ func boolStr(b bool) string {
 		return "true"
 	}
 	return "false"
+}
+
+func TestUpgradeMigratesLegacyPointsIntoBalance(t *testing.T) {
+	dbPath := t.TempDir() + "/legacy.db"
+	legacyDB, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = legacyDB.Exec(`CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,name TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'active',payload TEXT NOT NULL DEFAULT '{}',deleted_at TEXT,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = legacyDB.Exec(`INSERT INTO records(id,kind,name,status,payload) VALUES(10,'volunteers','老志愿者','active','{}'),(11,'points','历史积分一','active','{"volunteer_id":10,"amount":80}'),(12,'points','历史积分二','active','{"target_id":10,"points":70}')`); err != nil {
+		t.Fatal(err)
+	}
+	if err = legacyDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("DB_PATH", dbPath)
+	a, err := newApp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.db.Close() })
+	if got := balanceOf(t, a, 10); got != 150 {
+		t.Fatalf("migrated balance=%d, want 150", got)
+	}
+	if err = a.migrate(); err != nil {
+		t.Fatalf("repeat migration: %v", err)
+	}
+	if got := balanceOf(t, a, 10); got != 150 {
+		t.Fatalf("balance after repeat migration=%d, want 150", got)
+	}
+	itemID := mustCreateItem(t, a, "历史积分可兑物品", 120, 1, true)
+	applyExchange(t, a, 10, itemID)
+	if got := balanceOf(t, a, 10); got != 30 {
+		t.Fatalf("balance after exchange=%d, want 30", got)
+	}
 }
 
 func TestExchangeItemCRUD(t *testing.T) {
@@ -650,6 +689,34 @@ func TestExchangeRecordsMethodNotAllowed(t *testing.T) {
 	}
 	if rr := do(t, a, http.MethodDelete, "/api/exchange_items", ""); rr.Code != 405 {
 		t.Fatalf("expected 405, got %d", rr.Code)
+	}
+}
+
+func TestIssueAndCancelRejectNonPostWithoutMutation(t *testing.T) {
+	a := newTestApp(t)
+	volunteerID := mustCreateVolunteer(t, a, "方法校验志愿者")
+	grantPoints(t, a, volunteerID, 500)
+	itemID := mustCreateItem(t, a, "方法校验物品", 100, 3, true)
+	recordID := applyExchange(t, a, volunteerID, itemID)
+
+	for _, action := range []string{"issue", "cancel"} {
+		for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+			target := "/api/exchange_records/" + strconv.Itoa(recordID) + "/" + action
+			if rr := do(t, a, method, target, `{"actor":"admin"}`); rr.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("%s %s status=%d body=%s", method, action, rr.Code, rr.Body.String())
+			}
+		}
+	}
+	var status string
+	if err := a.db.QueryRow(`SELECT status FROM exchange_records WHERE id=?`, recordID).Scan(&status); err != nil || status != "pending" {
+		t.Fatalf("record status=%q err=%v", status, err)
+	}
+	if got := balanceOf(t, a, volunteerID); got != 400 {
+		t.Fatalf("balance changed after rejected methods: %d", got)
+	}
+	var stock int
+	if err := a.db.QueryRow(`SELECT stock FROM exchange_items WHERE id=?`, itemID).Scan(&stock); err != nil || stock != 2 {
+		t.Fatalf("stock=%d err=%v", stock, err)
 	}
 }
 

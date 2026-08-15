@@ -70,6 +70,7 @@ func (a *app) migrate() error {
 		// point_balances tracks each volunteer's spendable points; grant_points
 		// credits it, exchange redemptions debit it, cancellations restore it.
 		`CREATE TABLE IF NOT EXISTS point_balances(volunteer_id INTEGER PRIMARY KEY,balance INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE IF NOT EXISTS legacy_point_migrations(record_id INTEGER PRIMARY KEY,volunteer_id INTEGER NOT NULL,points INTEGER NOT NULL,migrated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 		// exchange_items is the redeemable catalog maintained by admins.
 		`CREATE TABLE IF NOT EXISTS exchange_items(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,required_points INTEGER NOT NULL,stock INTEGER NOT NULL DEFAULT 0,enabled INTEGER NOT NULL DEFAULT 1,note TEXT NOT NULL DEFAULT '',deleted_at TEXT,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 		// exchange_records holds every redemption request and its lifecycle.
@@ -88,10 +89,78 @@ func (a *app) migrate() error {
 			return err
 		}
 	}
+	if err := a.migrateLegacyPoints(); err != nil {
+		return err
+	}
 	for _, n := range seeds {
 		_, _ = a.db.Exec(`INSERT INTO records(kind,name,status,payload) SELECT ?,?,'active','{}' WHERE NOT EXISTS(SELECT 1 FROM records WHERE kind=? AND name=? AND deleted_at IS NULL)`, seedKind, n, seedKind, n)
 	}
 	return nil
+}
+
+func (a *app) migrateLegacyPoints() error {
+	tx, err := a.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT id,payload FROM records WHERE kind='points' AND deleted_at IS NULL`)
+	if err != nil {
+		return err
+	}
+	type legacyPoint struct {
+		id      int
+		payload string
+	}
+	legacy := []legacyPoint{}
+	for rows.Next() {
+		var point legacyPoint
+		if err := rows.Scan(&point.id, &point.payload); err != nil {
+			rows.Close()
+			return err
+		}
+		legacy = append(legacy, point)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	for _, point := range legacy {
+		var payload map[string]any
+		if json.Unmarshal([]byte(point.payload), &payload) != nil {
+			continue
+		}
+		volunteerID := toInt(payload["volunteer_id"])
+		if volunteerID == 0 {
+			volunteerID = toInt(payload["target_id"])
+		}
+		points := toInt(payload["points"])
+		if points == 0 {
+			points = toInt(payload["amount"])
+		}
+		if volunteerID <= 0 || points == 0 {
+			continue
+		}
+		res, err := tx.Exec(`INSERT INTO legacy_point_migrations(record_id,volunteer_id,points) VALUES(?,?,?) ON CONFLICT(record_id) DO NOTHING`, point.id, volunteerID, points)
+		if err != nil {
+			return err
+		}
+		inserted, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if inserted == 0 {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT INTO point_balances(volunteer_id,balance,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(volunteer_id) DO UPDATE SET balance=balance+excluded.balance,updated_at=CURRENT_TIMESTAMP`, volunteerID, points); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -527,8 +596,16 @@ func (a *app) exchangeRecords(w http.ResponseWriter, r *http.Request) {
 		}
 		switch parts[3] {
 		case "issue":
+			if r.Method != http.MethodPost {
+				write(w, 405, resp{Code: 405, Message: "method_not_allowed"})
+				return
+			}
 			a.issueExchange(w, r, id)
 		case "cancel":
+			if r.Method != http.MethodPost {
+				write(w, 405, resp{Code: 405, Message: "method_not_allowed"})
+				return
+			}
 			a.cancelExchange(w, r, id)
 		default:
 			write(w, 404, resp{Code: 404, Message: "not_found"})
