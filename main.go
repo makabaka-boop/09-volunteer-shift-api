@@ -62,6 +62,8 @@ func (a *app) migrate() error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,name TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'active',payload TEXT NOT NULL DEFAULT '{}',deleted_at TEXT,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 		`CREATE TABLE IF NOT EXISTS audit_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,actor TEXT NOT NULL,action TEXT NOT NULL,kind TEXT,target_id INTEGER,note TEXT,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		certSchema,
+		certIndex,
 	}
 	for _, s := range stmts {
 		if _, err := a.db.Exec(s); err != nil {
@@ -92,7 +94,16 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) records(w http.ResponseWriter, r *http.Request) {
 	parts := split(r.URL.Path)
-	if len(parts) < 2 || !resources[parts[1]] {
+	if len(parts) < 2 {
+		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	// Certifications use a dedicated schema and set of handlers.
+	if parts[1] == "certifications" {
+		a.certRoutes(w, r, parts)
+		return
+	}
+	if !resources[parts[1]] {
 		write(w, 404, resp{Code: 404, Message: "unknown_resource"})
 		return
 	}
@@ -167,6 +178,12 @@ func (a *app) create(w http.ResponseWriter, r *http.Request, kind string) {
 		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
 		return
 	}
+	if kind == "shifts" {
+		if serrs := a.validateShiftPayload(in["payload"]); len(serrs) > 0 {
+			write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: serrs})
+			return
+		}
+	}
 	p := encode(in["payload"])
 	res, err := a.db.Exec(`INSERT INTO records(kind,name,status,payload) VALUES(?,?,?,?)`, kind, in["name"], value(in["status"], "active"), p)
 	if err != nil {
@@ -185,7 +202,11 @@ func (a *app) detail(w http.ResponseWriter, kind string, id int) {
 		write(w, 404, resp{Code: 404, Message: "not_found"})
 		return
 	}
-	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{"id": id, "kind": k, "name": n, "status": s, "payload": raw(p), "created_at": c, "updated_at": u}})
+	data := map[string]any{"id": id, "kind": k, "name": n, "status": s, "payload": raw(p), "created_at": c, "updated_at": u}
+	if kind == "volunteers" {
+		data["certifications"] = a.volunteerCertSummary(id)
+	}
+	write(w, 200, resp{Code: 0, Message: "ok", Data: data})
 }
 
 func (a *app) update(w http.ResponseWriter, r *http.Request, kind string, id int) {
@@ -193,6 +214,12 @@ func (a *app) update(w http.ResponseWriter, r *http.Request, kind string, id int
 	if len(errs) > 0 {
 		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
 		return
+	}
+	if kind == "shifts" {
+		if serrs := a.validateShiftPayload(in["payload"]); len(serrs) > 0 {
+			write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: serrs})
+			return
+		}
 	}
 	res, err := a.db.Exec(`UPDATE records SET name=?,status=?,payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind=? AND id=? AND deleted_at IS NULL`, in["name"], value(in["status"], "active"), encode(in["payload"]), kind, id)
 	if err != nil {
@@ -233,6 +260,12 @@ func (a *app) doAction(w http.ResponseWriter, r *http.Request) {
 	}
 	var in map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&in)
+	// assign_shift carries real assignment validation; the remaining
+	// actions are handled by the generic audit-only path below.
+	if name == "assign_shift" {
+		a.assignShift(w, in)
+		return
+	}
 	actor, target := value(in["actor"], ""), int64(num(in["target_id"]))
 	if actor == "" || target == 0 {
 		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"actor and target_id are required"}})
@@ -258,14 +291,24 @@ func (a *app) doAction(w http.ResponseWriter, r *http.Request) {
 func (a *app) stats(w http.ResponseWriter, r *http.Request) {
 	rows, _ := a.db.Query(`SELECT kind,status,COUNT(*) FROM records WHERE deleted_at IS NULL GROUP BY kind,status ORDER BY kind`)
 	defer rows.Close()
-	out := []map[string]any{}
+	counts := []map[string]any{}
 	for rows.Next() {
 		var k, s string
 		var c int
 		_ = rows.Scan(&k, &s, &c)
-		out = append(out, map[string]any{"kind": k, "status": s, "count": c})
+		counts = append(counts, map[string]any{"kind": k, "status": s, "count": c})
 	}
-	write(w, 200, resp{Code: 0, Message: "ok", Data: out})
+	skillRows, _ := a.db.Query(`SELECT s.id, s.name, (SELECT COUNT(DISTINCT c.volunteer_id) FROM certifications c JOIN records v ON v.id=c.volunteer_id AND v.kind='volunteers' AND v.status='active' AND v.deleted_at IS NULL WHERE c.skill_id=s.id AND c.deleted_at IS NULL AND (c.expires_at IS NULL OR c.expires_at>=?)) FROM records s WHERE s.kind='skills' AND s.deleted_at IS NULL ORDER BY s.id`, today())
+	defer skillRows.Close()
+	avail := []map[string]any{}
+	for skillRows.Next() {
+		var sid int64
+		var sname string
+		var c int
+		_ = skillRows.Scan(&sid, &sname, &c)
+		avail = append(avail, map[string]any{"skill_id": sid, "skill_name": sname, "available_volunteers": c})
+	}
+	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{"counts": counts, "skill_availability": avail}})
 }
 
 func (a *app) audit(actor, action, kind string, id int64, note string) {

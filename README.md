@@ -22,3 +22,14 @@ curl 'http://localhost:8114/api/shifts?page=1&size=10&q=路口&sort=name'
 curl -X POST http://localhost:8114/api/actions/assign_shift -H 'Content-Type: application/json' -d '{"actor":"admin","target_id":1,"note":"分配志愿者"}'
 curl http://localhost:8114/api/stats
 ```
+
+## 技能认证
+
+认证接口使用 `YYYY-MM-DD` 日期和 `初级`、`中级`、`高级`三个等级。班次通过 `payload.required_skill_id` 与 `payload.min_skill_level` 声明技能要求，分配动作同时传入班次和志愿者编号。
+
+```bash
+curl -X POST http://localhost:8114/api/certifications -H 'Content-Type: application/json' -d '{"volunteer_id":4,"skill_id":1,"level":"中级","certified_at":"2026-08-01","expires_at":"2027-08-01","note":"现场考核通过","actor":"admin"}'
+curl 'http://localhost:8114/api/certifications?volunteer_id=4&skill_id=1&level=中级&valid=true'
+curl -X POST http://localhost:8114/api/shifts -H 'Content-Type: application/json' -d '{"name":"应急服务","actor":"admin","payload":{"required_skill_id":1,"min_skill_level":"中级"}}'
+curl -X POST http://localhost:8114/api/actions/assign_shift -H 'Content-Type: application/json' -d '{"actor":"admin","target_id":5,"volunteer_id":4,"note":"分配志愿者"}'
+```
