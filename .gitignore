@@ -5,3 +5,5 @@ data/
 bin/
 dist/
 coverage.out
+/volunteer_shift_api
+/app
