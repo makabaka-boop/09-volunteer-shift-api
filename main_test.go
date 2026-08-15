@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -112,6 +113,50 @@ func TestHealthCreateList(t *testing.T) {
 	if rr.Code != 200 || !bytes.Contains(rr.Body.Bytes(), []byte("周末路口引导")) {
 		t.Fatalf("list failed: %d %s", rr.Code, rr.Body.String())
 	}
+}
+
+func TestUpgradeMigratesLegacyAssignmentForMakeupCheckin(t *testing.T) {
+	dbPath := t.TempDir() + "/legacy.db"
+	legacyDB, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = legacyDB.Exec(`CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,name TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'active',payload TEXT NOT NULL DEFAULT '{}',deleted_at TEXT,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	shiftPayload, _ := json.Marshal(map[string]any{
+		"slots": 5, "start_at": now.Add(-time.Hour).Format(time.RFC3339), "end_at": now.Add(time.Hour).Format(time.RFC3339),
+	})
+	if _, err = legacyDB.Exec(`INSERT INTO records(id,kind,name,status,payload) VALUES(101,'shifts','旧班次','active',?),(102,'volunteers','老志愿者','active','{}'),(103,'assignments','旧分配','active',?)`, string(shiftPayload), `{"shift_id":101,"volunteer_id":102,"note":"升级前分配"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err = legacyDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("DB_PATH", dbPath)
+	a, err := newApp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.db.Close() })
+	rr := doReq(t, a, http.MethodGet, "/api/assignments/103", "")
+	assertStatus(t, rr, http.StatusOK)
+	data := decode(t, rr)["data"].(map[string]any)
+	if data["status"] != statusAssigned || int(data["shift_id"].(float64)) != 101 || int(data["volunteer_id"].(float64)) != 102 {
+		t.Fatalf("unexpected migrated assignment: %v", data)
+	}
+	if err = a.migrate(); err != nil {
+		t.Fatalf("repeat migration: %v", err)
+	}
+	var count int
+	if err = a.db.QueryRow(`SELECT COUNT(*) FROM assignments WHERE id=103`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("migrated assignment count=%d err=%v", count, err)
+	}
+	body := `{"actor":"admin","assignment_id":103,"checkin_at":"` + now.Format(time.RFC3339) + `","reason":"升级后补录"}`
+	assertStatus(t, doReq(t, a, http.MethodPost, "/api/actions/makeup_checkin", body), http.StatusOK)
 }
 
 // TestFullLifecycle exercises the normal flow: assign -> checkin -> complete -> grant.
@@ -372,6 +417,10 @@ func TestStatsMakeup(t *testing.T) {
 	mk("s1", "admin_a", "原因一")
 	mk("s2", "admin_a", "原因二")
 	mk("s3", "admin_b", "原因三")
+	previousMonth := now.AddDate(0, -1, 0).Format(time.RFC3339)
+	if _, err := a.db.Exec(`INSERT INTO assignments(shift_id,volunteer_id,status,checkin_at,checkin_source,checkin_operator) VALUES(?,?,?,?,?,?)`, shift, 9999, statusCheckedIn, previousMonth, sourceMakeup, "old_admin"); err != nil {
+		t.Fatal(err)
+	}
 
 	rr := doReq(t, a, http.MethodGet, "/api/stats", "")
 	assertStatus(t, rr, 200)
@@ -391,6 +440,9 @@ func TestStatsMakeup(t *testing.T) {
 	}
 	if got["admin_a"] != 2 || got["admin_b"] != 1 {
 		t.Fatalf("expected admin_a=2 admin_b=1, got %v", got)
+	}
+	if got["old_admin"] != 0 {
+		t.Fatalf("previous-month operator included: %v", got)
 	}
 }
 

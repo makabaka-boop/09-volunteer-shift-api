@@ -112,10 +112,83 @@ func (a *app) migrate() error {
 			return err
 		}
 	}
+	if err := a.migrateLegacyAssignments(); err != nil {
+		return err
+	}
 	for _, n := range seeds {
 		_, _ = a.db.Exec(`INSERT INTO records(kind,name,status,payload) SELECT ?,?,'active','{}' WHERE NOT EXISTS(SELECT 1 FROM records WHERE kind=? AND name=? AND deleted_at IS NULL)`, seedKind, n, seedKind, n)
 	}
 	return nil
+}
+
+func (a *app) migrateLegacyAssignments() error {
+	tx, err := a.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT id,status,payload,deleted_at,created_at,updated_at FROM records WHERE kind='assignments'`)
+	if err != nil {
+		return err
+	}
+	type legacyAssignment struct {
+		id                   int
+		status, payload      string
+		deletedAt            sql.NullString
+		createdAt, updatedAt string
+	}
+	legacy := []legacyAssignment{}
+	for rows.Next() {
+		var old legacyAssignment
+		if err := rows.Scan(&old.id, &old.status, &old.payload, &old.deletedAt, &old.createdAt, &old.updatedAt); err != nil {
+			rows.Close()
+			return err
+		}
+		legacy = append(legacy, old)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	for _, old := range legacy {
+		var payload map[string]any
+		if json.Unmarshal([]byte(old.payload), &payload) != nil {
+			continue
+		}
+		shiftID := intID(payload["shift_id"])
+		if shiftID == 0 {
+			shiftID = intID(payload["target_id"])
+		}
+		volunteerID := intID(payload["volunteer_id"])
+		if shiftID == 0 || volunteerID == 0 {
+			continue
+		}
+		checkinAt := valueAny(payload["checkin_at"], "")
+		checkinSource := valueAny(payload["checkin_source"], "")
+		if checkinAt != "" && checkinSource != sourceNormal && checkinSource != sourceMakeup {
+			checkinSource = sourceNormal
+		}
+		completeAt := valueAny(payload["complete_at"], "")
+		status := statusAssigned
+		switch {
+		case old.deletedAt.Valid || old.status == statusCancelled:
+			status = statusCancelled
+		case completeAt != "" || old.status == statusCompleted:
+			status = statusCompleted
+		case checkinAt != "" || old.status == statusCheckedIn:
+			status = statusCheckedIn
+		}
+		_, err = tx.Exec(`INSERT INTO assignments(id,shift_id,volunteer_id,status,checkin_at,checkin_source,checkin_reason,checkin_operator,complete_at,note,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
+			old.id, shiftID, volunteerID, status, nullableString(checkinAt), nullableString(checkinSource), nullableString(valueAny(payload["checkin_reason"], "")), nullableString(valueAny(payload["checkin_operator"], "")), nullableString(completeAt), nullableString(valueAny(payload["note"], "")), old.createdAt, old.updatedAt)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -815,9 +888,9 @@ func (a *app) stats(w http.ResponseWriter, r *http.Request) {
 			_ = mrows.Scan(&at, &op)
 			if t, err := time.Parse(time.RFC3339, at); err == nil && t.Year() == now.Year() && t.Month() == now.Month() {
 				monthCount++
-			}
-			if op != "" {
-				byOperator[op]++
+				if op != "" {
+					byOperator[op]++
+				}
 			}
 		}
 		mrows.Close()
@@ -1058,6 +1131,12 @@ func value(v any, d string) string {
 func valueAny(v any, d string) string { return value(v, d) }
 func num(v any) int                   { f, _ := v.(float64); return int(f) }
 func intID(v any) int                 { return num(v) }
+func nullableString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
 func raw(s string) any {
 	var v any
 	if json.Unmarshal([]byte(s), &v) != nil {
