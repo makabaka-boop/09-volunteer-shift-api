@@ -184,6 +184,10 @@ func (a *app) create(w http.ResponseWriter, r *http.Request, kind string) {
 			return
 		}
 	}
+	if kind == "assignments" {
+		a.createAssignment(w, in)
+		return
+	}
 	p := encode(in["payload"])
 	res, err := a.db.Exec(`INSERT INTO records(kind,name,status,payload) VALUES(?,?,?,?)`, kind, in["name"], value(in["status"], "active"), p)
 	if err != nil {
@@ -192,6 +196,54 @@ func (a *app) create(w http.ResponseWriter, r *http.Request, kind string) {
 	}
 	id, _ := res.LastInsertId()
 	a.audit(value(in["actor"], "system"), "create", kind, id, "")
+	write(w, 201, resp{Code: 0, Message: "created", Data: map[string]any{"id": id}})
+}
+
+func (a *app) createAssignment(w http.ResponseWriter, in map[string]any) {
+	payload, _ := in["payload"].(map[string]any)
+	shiftID := int64(num(payload["shift_id"]))
+	if shiftID == 0 {
+		shiftID = int64(num(payload["target_id"]))
+	}
+	if shiftID == 0 {
+		shiftID = int64(num(in["shift_id"]))
+	}
+	if shiftID == 0 {
+		shiftID = int64(num(in["target_id"]))
+	}
+	volunteerID := int64(num(payload["volunteer_id"]))
+	if volunteerID == 0 {
+		volunteerID = int64(num(in["volunteer_id"]))
+	}
+	if shiftID == 0 || volunteerID == 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"shift_id and volunteer_id are required"}})
+		return
+	}
+
+	tx, err := a.db.Begin()
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "tx_error"})
+		return
+	}
+	defer tx.Rollback()
+	if status, message, validationErr := validateAssignment(tx, shiftID, volunteerID); validationErr != "" {
+		write(w, status, resp{Code: status, Message: message, Errors: []string{validationErr}})
+		return
+	}
+	res, err := tx.Exec(`INSERT INTO records(kind,name,status,payload) VALUES('assignments',?,?,?)`, in["name"], value(in["status"], "active"), encode(in["payload"]))
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	id, _ := res.LastInsertId()
+	if err := txAudit(tx, value(in["actor"], "system"), "create", "assignments", id, ""); err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		write(w, 500, resp{Code: 500, Message: "tx_commit_failed"})
+		return
+	}
 	write(w, 201, resp{Code: 0, Message: "created", Data: map[string]any{"id": id}})
 }
 

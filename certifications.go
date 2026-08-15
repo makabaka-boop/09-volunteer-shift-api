@@ -144,6 +144,10 @@ func activeCertExists(tx *sql.Tx, volunteerID, skillID, excludeID int64) (bool, 
 	return true, nil
 }
 
+func certIsCurrentlyValid(hasExpires bool, expiresAt string) bool {
+	return !hasExpires || expiresAt >= today()
+}
+
 // txAudit writes an audit log entry within a transaction so the audit
 // record commits or rolls back together with the data change.
 func txAudit(tx *sql.Tx, actor, action, kind string, id int64, note string) error {
@@ -257,12 +261,14 @@ func (a *app) createCert(w http.ResponseWriter, r *http.Request) {
 		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"skill not found"}})
 		return
 	}
-	if dup, err := activeCertExists(tx, in.volunteerID, in.skillID, 0); err != nil {
-		write(w, 500, resp{Code: 500, Message: "db_error"})
-		return
-	} else if dup {
-		write(w, 409, resp{Code: 409, Message: "conflict", Errors: []string{"an active certification already exists for this volunteer and skill"}})
-		return
+	if certIsCurrentlyValid(in.hasExpires, in.expiresAt) {
+		if dup, err := activeCertExists(tx, in.volunteerID, in.skillID, 0); err != nil {
+			write(w, 500, resp{Code: 500, Message: "db_error"})
+			return
+		} else if dup {
+			write(w, 409, resp{Code: 409, Message: "conflict", Errors: []string{"an active certification already exists for this volunteer and skill"}})
+			return
+		}
 	}
 	var expires any
 	if in.hasExpires {
@@ -401,12 +407,14 @@ func (a *app) updateCert(w http.ResponseWriter, r *http.Request, id int) {
 		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"skill not found"}})
 		return
 	}
-	if dup, err := activeCertExists(tx, vid, sid, int64(id)); err != nil {
-		write(w, 500, resp{Code: 500, Message: "db_error"})
-		return
-	} else if dup {
-		write(w, 409, resp{Code: 409, Message: "conflict", Errors: []string{"an active certification already exists for this volunteer and skill"}})
-		return
+	if certIsCurrentlyValid(hasExpires, expiresStr) {
+		if dup, err := activeCertExists(tx, vid, sid, int64(id)); err != nil {
+			write(w, 500, resp{Code: 500, Message: "db_error"})
+			return
+		} else if dup {
+			write(w, 409, resp{Code: 409, Message: "conflict", Errors: []string{"an active certification already exists for this volunteer and skill"}})
+			return
+		}
 	}
 	if _, err := tx.Exec(`UPDATE certifications SET volunteer_id=?,skill_id=?,level=?,certified_at=?,expires_at=?,note=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, vid, sid, level, certifiedAt, expiresVal, note, id); err != nil {
 		write(w, 500, resp{Code: 500, Message: "db_error"})
@@ -524,37 +532,9 @@ func (a *app) assignShift(w http.ResponseWriter, in map[string]any) {
 		return
 	}
 	defer tx.Rollback()
-	var sPayload string
-	if err := tx.QueryRow(`SELECT payload FROM records WHERE kind='shifts' AND id=? AND deleted_at IS NULL`, shiftID).Scan(&sPayload); err != nil {
-		write(w, 404, resp{Code: 404, Message: "not_found", Errors: []string{"shift not found"}})
+	if status, message, validationErr := validateAssignment(tx, shiftID, volunteerID); validationErr != "" {
+		write(w, status, resp{Code: status, Message: message, Errors: []string{validationErr}})
 		return
-	}
-	var vStatus string
-	if err := tx.QueryRow(`SELECT status FROM records WHERE kind='volunteers' AND id=? AND deleted_at IS NULL`, volunteerID).Scan(&vStatus); err != nil {
-		write(w, 404, resp{Code: 404, Message: "not_found", Errors: []string{"volunteer not found"}})
-		return
-	}
-	if vStatus != "active" {
-		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"volunteer is not active"}})
-		return
-	}
-	payload, _ := raw(sPayload).(map[string]any)
-	if reqSkill := int64(num(payload["required_skill_id"])); reqSkill != 0 {
-		minLevel := value(payload["min_skill_level"], "初级")
-		if levelRank[minLevel] == 0 {
-			minLevel = "初级"
-		}
-		var cLevel string
-		var cExpires sql.NullString
-		err := tx.QueryRow(`SELECT level, expires_at FROM certifications WHERE volunteer_id=? AND skill_id=? AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at >= ?) ORDER BY CASE level WHEN '高级' THEN 3 WHEN '中级' THEN 2 WHEN '初级' THEN 1 ELSE 0 END DESC LIMIT 1`, volunteerID, reqSkill, today()).Scan(&cLevel, &cExpires)
-		if err != nil {
-			write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"volunteer has no valid certification for the required skill"}})
-			return
-		}
-		if levelRank[cLevel] < levelRank[minLevel] {
-			write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"certification level insufficient"}})
-			return
-		}
 	}
 	note := value(in["note"], "")
 	if err := txAudit(tx, actor, "assign_shift", "assignments", shiftID, fmt.Sprintf("volunteer_id=%d; %s", volunteerID, note)); err != nil {
@@ -566,4 +546,39 @@ func (a *app) assignShift(w http.ResponseWriter, in map[string]any) {
 		return
 	}
 	write(w, 200, resp{Code: 0, Message: "done"})
+}
+
+func validateAssignment(tx *sql.Tx, shiftID, volunteerID int64) (int, string, string) {
+	var shiftPayload string
+	if err := tx.QueryRow(`SELECT payload FROM records WHERE kind='shifts' AND id=? AND deleted_at IS NULL`, shiftID).Scan(&shiftPayload); err != nil {
+		return http.StatusNotFound, "not_found", "shift not found"
+	}
+	var volunteerStatus string
+	if err := tx.QueryRow(`SELECT status FROM records WHERE kind='volunteers' AND id=? AND deleted_at IS NULL`, volunteerID).Scan(&volunteerStatus); err != nil {
+		return http.StatusNotFound, "not_found", "volunteer not found"
+	}
+	if volunteerStatus != "active" {
+		return http.StatusBadRequest, "validation_failed", "volunteer is not active"
+	}
+	payload, _ := raw(shiftPayload).(map[string]any)
+	requiredSkill := int64(num(payload["required_skill_id"]))
+	if requiredSkill == 0 {
+		return 0, "", ""
+	}
+	minLevel := value(payload["min_skill_level"], "初级")
+	if levelRank[minLevel] == 0 {
+		minLevel = "初级"
+	}
+	var certLevel string
+	err := tx.QueryRow(`SELECT level FROM certifications WHERE volunteer_id=? AND skill_id=? AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at >= ?) ORDER BY CASE level WHEN '高级' THEN 3 WHEN '中级' THEN 2 WHEN '初级' THEN 1 ELSE 0 END DESC LIMIT 1`, volunteerID, requiredSkill, today()).Scan(&certLevel)
+	if err == sql.ErrNoRows {
+		return http.StatusBadRequest, "validation_failed", "volunteer has no valid certification for the required skill"
+	}
+	if err != nil {
+		return http.StatusInternalServerError, "db_error", "failed to validate certification"
+	}
+	if levelRank[certLevel] < levelRank[minLevel] {
+		return http.StatusBadRequest, "validation_failed", "certification level insufficient"
+	}
+	return 0, "", ""
 }

@@ -97,6 +97,30 @@ func TestCertificationValidationAndUniqueness(t *testing.T) {
 	}
 }
 
+func TestHistoricalCertificationAllowedAlongsideCurrentCertification(t *testing.T) {
+	a := newTestApp(t)
+	volunteerID := createRecord(t, a, "volunteers", "历史认证志愿者", "active", `{}`)
+	skillID := seededSkillID(t, a)
+	currentStart := time.Now().AddDate(0, -1, 0).Format("2006-01-02")
+	currentEnd := time.Now().AddDate(0, 1, 0).Format("2006-01-02")
+	current := fmt.Sprintf(`{"volunteer_id":%d,"skill_id":%d,"level":"高级","certified_at":%q,"expires_at":%q}`, volunteerID, skillID, currentStart, currentEnd)
+	if rr := requestJSON(t, a, http.MethodPost, "/api/certifications", current); rr.Code != http.StatusCreated {
+		t.Fatalf("create current certification: %d %s", rr.Code, rr.Body.String())
+	}
+
+	historyStart := time.Now().AddDate(-2, 0, 0).Format("2006-01-02")
+	historyEnd := time.Now().AddDate(-1, 0, 0).Format("2006-01-02")
+	history := fmt.Sprintf(`{"volunteer_id":%d,"skill_id":%d,"level":"初级","certified_at":%q,"expires_at":%q}`, volunteerID, skillID, historyStart, historyEnd)
+	if rr := requestJSON(t, a, http.MethodPost, "/api/certifications", history); rr.Code != http.StatusCreated {
+		t.Fatalf("backfill historical certification: %d %s", rr.Code, rr.Body.String())
+	}
+
+	var count int
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM certifications WHERE volunteer_id=? AND skill_id=? AND deleted_at IS NULL`, volunteerID, skillID).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("certification count=%d err=%v", count, err)
+	}
+}
+
 func TestCertificationFilterSummaryAndStats(t *testing.T) {
 	a := newTestApp(t)
 	volunteerID := createRecord(t, a, "volunteers", "李四", "active", `{}`)
@@ -158,5 +182,57 @@ func TestAssignmentRequiresSufficientCurrentCertification(t *testing.T) {
 	rr = requestJSON(t, a, http.MethodPost, "/api/actions/assign_shift", assign)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("qualified assignment: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestDirectAssignmentCreationEnforcesVolunteerAndCertification(t *testing.T) {
+	a := newTestApp(t)
+	skillID := seededSkillID(t, a)
+	shiftID := createRecord(t, a, "shifts", "高级技能班次", "active", fmt.Sprintf(`{"required_skill_id":%d,"min_skill_level":"高级"}`, skillID))
+	directAssignment := func(volunteerID int) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"name":"直接分配","actor":"admin","payload":{"shift_id":%d,"volunteer_id":%d}}`, shiftID, volunteerID)
+		return requestJSON(t, a, http.MethodPost, "/api/assignments", body)
+	}
+
+	inactiveID := createRecord(t, a, "volunteers", "停用志愿者", "inactive", `{}`)
+	if rr := directAssignment(inactiveID); rr.Code != http.StatusBadRequest || !bytes.Contains(rr.Body.Bytes(), []byte("not active")) {
+		t.Fatalf("inactive direct assignment: %d %s", rr.Code, rr.Body.String())
+	}
+
+	volunteerID := createRecord(t, a, "volunteers", "技能不足志愿者", "active", `{}`)
+	start := time.Now().AddDate(-1, 0, 0).Format("2006-01-02")
+	future := time.Now().AddDate(1, 0, 0).Format("2006-01-02")
+	lowCert := fmt.Sprintf(`{"volunteer_id":%d,"skill_id":%d,"level":"中级","certified_at":%q,"expires_at":%q}`, volunteerID, skillID, start, future)
+	if rr := requestJSON(t, a, http.MethodPost, "/api/certifications", lowCert); rr.Code != http.StatusCreated {
+		t.Fatalf("create low certification: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := directAssignment(volunteerID); rr.Code != http.StatusBadRequest || !bytes.Contains(rr.Body.Bytes(), []byte("level insufficient")) {
+		t.Fatalf("low-level direct assignment: %d %s", rr.Code, rr.Body.String())
+	}
+
+	expiredVolunteerID := createRecord(t, a, "volunteers", "认证过期志愿者", "active", `{}`)
+	expiredStart := time.Now().AddDate(-2, 0, 0).Format("2006-01-02")
+	expiredEnd := time.Now().AddDate(-1, 0, 0).Format("2006-01-02")
+	expiredCert := fmt.Sprintf(`{"volunteer_id":%d,"skill_id":%d,"level":"高级","certified_at":%q,"expires_at":%q}`, expiredVolunteerID, skillID, expiredStart, expiredEnd)
+	if rr := requestJSON(t, a, http.MethodPost, "/api/certifications", expiredCert); rr.Code != http.StatusCreated {
+		t.Fatalf("create expired certification: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := directAssignment(expiredVolunteerID); rr.Code != http.StatusBadRequest || !bytes.Contains(rr.Body.Bytes(), []byte("no valid certification")) {
+		t.Fatalf("expired direct assignment: %d %s", rr.Code, rr.Body.String())
+	}
+
+	var assignments int
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM records WHERE kind='assignments'`).Scan(&assignments); err != nil || assignments != 0 {
+		t.Fatalf("rejected assignments persisted=%d err=%v", assignments, err)
+	}
+	var lowCertID int
+	if err := a.db.QueryRow(`SELECT id FROM certifications WHERE volunteer_id=? AND skill_id=?`, volunteerID, skillID).Scan(&lowCertID); err != nil {
+		t.Fatal(err)
+	}
+	if rr := requestJSON(t, a, http.MethodPatch, fmt.Sprintf("/api/certifications/%d", lowCertID), `{"level":"高级"}`); rr.Code != http.StatusOK {
+		t.Fatalf("upgrade certification: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := directAssignment(volunteerID); rr.Code != http.StatusCreated {
+		t.Fatalf("qualified direct assignment: %d %s", rr.Code, rr.Body.String())
 	}
 }
