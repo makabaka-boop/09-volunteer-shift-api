@@ -5,3 +5,7 @@ data/
 bin/
 dist/
 coverage.out
+# compiled binaries produced by `go build` / `go test`
+/volunteer_shift_api
+/volunteer_shift_api.test
+*.test
